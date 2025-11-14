@@ -123,9 +123,10 @@ app.get("/api/incidents", async (req, res) => {
         headers: { Authorization: `Bearer ${session.access_token}` },
       }
     );
-    res.json(r.data);
+    return res.json(r.data);
   } catch (e) {
-    if (e.response.status == 401 && session.refresh_token) {
+    // If unauthorized, try refresh + retry once
+    if (e?.response?.status === 401 && session?.refresh_token) {
       const data = {
         grant_type: "refresh_token",
         refresh_token: session.refresh_token,
@@ -137,20 +138,205 @@ app.get("/api/incidents", async (req, res) => {
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
         });
 
-        tokenStore.set(sid, { ...session, ...refresh.data });
+        const updated = { ...session, ...refresh.data };
+        tokenStore.set(sid, updated);
 
         const retry = await axios.get(
-          `${SN_INTANCE}/api/now/table/incident?sysparm_display_value=true&sysparm_fields=number%2Cstate%2Cpriority%2Cshort_description`,
+          `${SN_INTANCE}/api/now/table/incident?sysparm_display_value=true&sysparm_fields=sys_id,number,state,priority,short_description`,
           {
-            headers: { Authorization: `Bearer ${session.access_token}` },
+            headers: { Authorization: `Bearer ${updated.access_token}` },
           }
         );
-        res.json(r.data);
-      } catch (e) {
-        res.status(401).send("Session Expired");
+
+        return res.json(retry.data);
+      } catch (refreshErr) {
+        return res.status(401).send("Session Expired");
       }
-      res.status(e.response.status || 500).send("Upstream error");
     }
+
+    // generic upstream error
+    const status = e?.response?.status || 500;
+    const body = e?.response?.data || { message: e.message };
+    return res.status(status).json(body);
+  }
+});
+
+// Update an incident in ServiceNow
+app.put("/api/incidents/:sys_id", async (req, res) => {
+  const sid = req.cookies.sid;
+  const session = tokenStore.get(sid);
+
+  if (!session || !session.access_token) return res.status(401).send("Not authenticated");
+
+  const { sys_id } = req.params;
+  const updateBody = req.body || {};
+
+  const endpoint = `${SN_INTANCE}/api/now/table/incident/${sys_id}`;
+
+  try {
+    const r = await axios.patch(endpoint, updateBody, {
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+    });
+
+    return res.json(r.data);
+  } catch (e) {
+    // try refresh flow if 401
+    if (e?.response?.status === 401 && session?.refresh_token) {
+      try {
+        const data = {
+          grant_type: "refresh_token",
+          refresh_token: session.refresh_token,
+          client_id: CLIENT_ID,
+        };
+
+        const refresh = await axios.post(tokenEndpoint, stringify(data), {
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        });
+
+        const updated = { ...session, ...refresh.data };
+        tokenStore.set(sid, updated);
+
+        const retry = await axios.patch(endpoint, updateBody, {
+          headers: {
+            Authorization: `Bearer ${updated.access_token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+        });
+
+        return res.json(retry.data);
+      } catch (refreshErr) {
+        console.error("incident update refresh error:", refreshErr?.response?.data || refreshErr.message);
+        return res.status(401).send("Session Expired");
+      }
+    }
+
+    console.error("incident update error:", e?.response?.status, e?.response?.data || e.message);
+    const status = e?.response?.status || 500;
+    const body = e?.response?.data || { message: e.message };
+    return res.status(status).json(body);
+  }
+});
+
+// Create a new incident in ServiceNow
+app.post("/api/incidents", async (req, res) => {
+  const sid = req.cookies.sid;
+  const session = tokenStore.get(sid);
+
+  if (!session || !session.access_token) return res.status(401).send("Not authenticated");
+
+  const createBody = req.body || {};
+  const endpoint = `${SN_INTANCE}/api/now/table/incident`;
+
+  try {
+    const r = await axios.post(endpoint, createBody, {
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+    });
+
+    return res.json(r.data);
+  } catch (e) {
+    // try refresh flow if 401
+    if (e?.response?.status === 401 && session?.refresh_token) {
+      try {
+        const data = {
+          grant_type: "refresh_token",
+          refresh_token: session.refresh_token,
+          client_id: CLIENT_ID,
+        };
+
+        const refresh = await axios.post(tokenEndpoint, stringify(data), {
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        });
+
+        const updated = { ...session, ...refresh.data };
+        tokenStore.set(sid, updated);
+
+        const retry = await axios.post(endpoint, createBody, {
+          headers: {
+            Authorization: `Bearer ${updated.access_token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+        });
+
+        return res.json(retry.data);
+      } catch (refreshErr) {
+        console.error("incident create refresh error:", refreshErr?.response?.data || refreshErr.message);
+        return res.status(401).send("Session Expired");
+      }
+    }
+
+    console.error("incident create error:", e?.response?.status, e?.response?.data || e.message);
+    const status = e?.response?.status || 500;
+    const body = e?.response?.data || { message: e.message };
+    return res.status(status).json(body);
+  }
+});
+
+// Delete an incident from ServiceNow
+app.delete("/api/incidents/:sys_id", async (req, res) => {
+  const sid = req.cookies.sid;
+  const session = tokenStore.get(sid);
+
+  if (!session || !session.access_token) return res.status(401).send("Not authenticated");
+
+  const { sys_id } = req.params;
+  const endpoint = `${SN_INTANCE}/api/now/table/incident/${sys_id}`;
+
+  try {
+    const r = await axios.delete(endpoint, {
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+    });
+
+    return res.json({ message: "Incident deleted successfully" });
+  } catch (e) {
+    // try refresh flow if 401
+    if (e?.response?.status === 401 && session?.refresh_token) {
+      try {
+        const data = {
+          grant_type: "refresh_token",
+          refresh_token: session.refresh_token,
+          client_id: CLIENT_ID,
+        };
+
+        const refresh = await axios.post(tokenEndpoint, stringify(data), {
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        });
+
+        const updated = { ...session, ...refresh.data };
+        tokenStore.set(sid, updated);
+
+        const retry = await axios.delete(endpoint, {
+          headers: {
+            Authorization: `Bearer ${updated.access_token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+        });
+
+        return res.json({ message: "Incident deleted successfully" });
+      } catch (refreshErr) {
+        console.error("incident delete refresh error:", refreshErr?.response?.data || refreshErr.message);
+        return res.status(401).send("Session Expired");
+      }
+    }
+
+    console.error("incident delete error:", e?.response?.status, e?.response?.data || e.message);
+    const status = e?.response?.status || 500;
+    const body = e?.response?.data || { message: e.message };
+    return res.status(status).json(body);
   }
 });
 
